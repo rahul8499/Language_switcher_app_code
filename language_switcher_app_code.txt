@@ -1,0 +1,988 @@
+Models.py
+class Tenant(models.Model):
+    """
+    Tenant - Each tenant can have multiple users and projects.
+    Tenants are created under a Partner.
+    """
+    class Meta:
+        permissions = [
+            ("can_get_organization_name", "Can get organization name"),
+            ("can_change_organization_name", "Can change organization name"),
+            ("can_get_billing", "Can get billing details"),
+            ("can_upload_tenant_logo", "Can upload  tenant logo"),
+            ("can_get_logo", "Can get tenant logo"),
+            ("can_view_team_settings", "Can view team members and roles in settings"),
+            ("can_add_invite_team_member", "Can add invite team member in settings"),
+            ("can_update_tenant_roles", "Can update tenant primary/secondary/billing users"),
+            ("can_view_tenant_active_plan_summary", "Can view tenant active plan summary"),
+            ("can_view_support_tickets", "Can view tenant support tickets"),
+            ("add_create_ticket_by_useremail", "Can create support ticket by user email"),
+
+        ]
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    name = models.CharField(max_length=100)
+    partner = models.ForeignKey(Partner, on_delete=models.CASCADE, related_name='tenant_partner1')
+    primary_contact = models.ForeignKey(Contact, on_delete=models.CASCADE, related_name='tenant_primary_contact')
+    internal_users = models.ManyToManyField(InternalUser, related_name='tenant_internal_users')
+    # current_subscription = models.ForeignKey(SubscriptionType, on_delete=models.CASCADE,
+    #                                          related_name='tenant_subscription_type', null=True, blank=True)
+    allow_external_users = models.BooleanField(default=False,null=True, blank=True)
+    external_users = models.ManyToManyField(ExternalUser, related_name='tenant_external_users',    blank=True
+)
+    created_at = models.DateTimeField(default=timezone.now)
+    is_active = models.BooleanField(default=True)
+    # updated_at = models.DateTimeField(default=timezone.now)
+    created_by = models.ForeignKey(CustomUser, on_delete=models.CASCADE, related_name='tenant_cb')
+    # updated_by = models.ForeignKey(CustomUser, on_delete=models.CASCADE, related_name='tenant_ub')
+    #Integrations - Support Ticketing tool, JIRA, Slack, etc.
+    ticketing_tool_refid = models.CharField(max_length=10, null=True, blank=True)
+    jira_integration = models.ForeignKey(JiraIntegration, on_delete=models.CASCADE, related_name='tenant_jira', null=True, blank=True)
+    slack_integration = models.ForeignKey(SlackIntegration, on_delete=models.CASCADE, related_name='tenant_slack', null=True, blank=True)
+    # Report template
+    current_template = models.ForeignKey(ReportTemplates, on_delete=models.CASCADE,
+                                         related_name='tenant_report_template', null=True, blank=True)
+    
+    logo_file_name = models.CharField(max_length=255, null=True, blank=True)
+    logo_s3_key = models.CharField(max_length=512, null=True, blank=True)
+    logo_uploaded_at = models.DateTimeField(null=True, blank=True)
+    logo_uploaded_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name="tenant_logos"
+    )
+    primary_user = models.ForeignKey(
+        InternalUser,
+        null=True,
+        blank=True,
+        on_delete=models.SET_NULL,
+        related_name="primary_in_tenants"
+    )
+    secondary_user = models.ForeignKey(
+        InternalUser,
+        null=True,
+        blank=True,
+        on_delete=models.SET_NULL,
+        related_name="secondary_in_tenants"
+    )
+    billing_admin_user = models.ForeignKey(  InternalUser,
+        null=True,
+        blank=True,
+        on_delete=models.SET_NULL,
+        related_name="billing_admin_in_tenants"
+    )
+    realm_name = models.CharField(max_length=100, null=True, blank=True)
+    client_id = models.CharField(max_length=100, null=True, blank=True)
+
+    # i18n: Tenant-level default language
+    LANGUAGE_CHOICES = [
+        ('en', 'English'),
+        ('hi', 'Hindi'),
+    ]
+    default_language = models.CharField(
+        max_length=10,
+        choices=LANGUAGE_CHOICES,
+        default='en',
+        help_text='Default language for all users in this tenant.'
+    )
+    def get_tenant_subscriptions(self):
+        return Subscription.objects.filter(tenant=self)
+
+    def is_tenant_subscription_active(self):
+        is_active = False
+        tsubscriptions = Subscription.objects.filter(tenant=self)
+        for tsub in tsubscriptions:
+            if tsub.is_subscription_active:
+                is_active = True
+                break
+        return is_active
+
+    def __str__(self):
+        return self.name
+
+class CustomUser(AbstractUser):
+    uuid = models.UUIDField(default=uuid.uuid4, unique=True, editable=False)
+    # realm_name = models.CharField(max_length=255, blank=True, null=True)
+    # client_id = models.CharField(max_length=255, blank=True, null=True)
+
+    LANGUAGE_CHOICES = [
+        ('en', 'English'),
+        ('hi', 'Hindi'),
+    ]
+    # User-level language override (None = inherit from tenant)
+    language_preference = models.CharField(
+        max_length=10,
+        choices=LANGUAGE_CHOICES,
+        null=True,
+        blank=True,
+        help_text='User language preference. If empty, tenant default language is used.'
+    )
+
+    def get_user_tenant(self):
+        utpm = UserTenantPartnerMapping.objects.filter(user=self).first()
+        return utpm.tenant
+
+    def get_effective_language(self):
+        """Return user's language, falling back to tenant default, then 'en'."""
+        if self.language_preference:
+            return self.language_preference
+        try:
+            tenant = self.get_user_tenant()
+            if tenant and tenant.default_language:
+                return tenant.default_language
+        except Exception:
+            pass
+        return 'en'
+    
+User = get_user_model()
+
+----------------------------------------------------------------------------------------------
+
+i18n_views.py
+
+
+"""
+i18n Views — Tenant & User Language Preference APIs
+=====================================================
+Endpoints:
+  GET/PATCH  /i18n/user/language/        → Get or set logged-in user's language
+  GET/PATCH  /i18n/tenant/language/      → Get or set tenant's default language
+  GET        /i18n/languages/            → List all supported languages
+"""
+
+from django.utils.translation import gettext_lazy as _
+from rest_framework import status
+from rest_framework.permissions import IsAuthenticated
+from rest_framework.response import Response
+from rest_framework.views import APIView
+
+from .models import UserTenantPartnerMapping
+
+SUPPORTED_LANGUAGES = [
+    {'code': 'en', 'name': 'English', 'native': 'English'},
+    {'code': 'hi', 'name': 'Hindi',   'native': 'हिन्दी'},
+]
+VALID_LANG_CODES = {lang['code'] for lang in SUPPORTED_LANGUAGES}
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Helper
+# ─────────────────────────────────────────────────────────────────────────────
+
+def _get_user_tenant(user):
+    """Return the Tenant for the given user, or None."""
+    utpm = UserTenantPartnerMapping.objects.filter(user=user).select_related('tenant').first()
+    return utpm.tenant if utpm else None
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# 1. Supported Languages List
+# ─────────────────────────────────────────────────────────────────────────────
+
+class SupportedLanguagesView(APIView):
+    """
+    GET /i18n/languages/
+    Returns a list of all supported languages.
+    No authentication required.
+    """
+    permission_classes = []
+
+    def get(self, request):
+        return Response({
+            'supported_languages': SUPPORTED_LANGUAGES,
+            'total': len(SUPPORTED_LANGUAGES),
+        }, status=status.HTTP_200_OK)
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# 2. User Language Preference
+# ─────────────────────────────────────────────────────────────────────────────
+
+class UserLanguagePreferenceView(APIView):
+    """
+    GET  /i18n/user/language/   → Returns the user's effective language
+    PATCH /i18n/user/language/  → Sets user's personal language override
+
+    Body (PATCH):
+        { "language": "hi" }    ← set to Hindi
+        { "language": null }    ← clear override, inherit from tenant
+    """
+    permission_classes = [IsAuthenticated]
+
+    def get(self, request):
+        user = request.user
+        tenant = _get_user_tenant(user)
+
+        # Effective language resolution: user → tenant → 'en'
+        effective = user.get_effective_language() if hasattr(user, 'get_effective_language') else 'en'
+
+        return Response({
+            'user_language_preference': user.language_preference,   # explicit override (may be null)
+            'tenant_default_language':  tenant.default_language if tenant else 'en',
+            'effective_language':       effective,
+            'supported_languages':      SUPPORTED_LANGUAGES,
+        }, status=status.HTTP_200_OK)
+
+    def patch(self, request):
+        user = request.user
+        language = request.data.get('language', '__not_provided__')
+
+        if language == '__not_provided__':
+            return Response(
+                {'error': _('Please provide a "language" field.')},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        # Allow null/empty → clear the user override
+        if language in (None, '', 'null'):
+            user.language_preference = None
+            user.save(update_fields=['language_preference'])
+            return Response({
+                'message': str(_('Language preference cleared. Tenant default will be used.')),
+                'effective_language': user.get_effective_language(),
+            }, status=status.HTTP_200_OK)
+
+        if language not in VALID_LANG_CODES:
+            return Response(
+                {'error': _('Invalid language code. Supported: en, hi')},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        user.language_preference = language
+        user.save(update_fields=['language_preference'])
+
+        return Response({
+            'message': str(_('Language preference updated successfully.')),
+            'language': language,
+            'effective_language': language,
+        }, status=status.HTTP_200_OK)
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# 3. Tenant Default Language
+# ─────────────────────────────────────────────────────────────────────────────
+
+class TenantLanguageView(APIView):
+    """
+    GET  /i18n/tenant/language/   → Returns the tenant's current default language
+    PATCH /i18n/tenant/language/  → Sets the tenant's default language (admin only)
+
+    Body (PATCH):
+        { "language": "hi" }
+    """
+    permission_classes = [IsAuthenticated]
+
+    def get(self, request):
+        tenant = _get_user_tenant(request.user)
+        if not tenant:
+            return Response(
+                {'error': str(_('Tenant not found.'))},
+                status=status.HTTP_404_NOT_FOUND,
+            )
+
+        return Response({
+            'tenant_id':               str(tenant.id),
+            'tenant_name':             tenant.name,
+            'default_language':        tenant.default_language,
+            'supported_languages':     SUPPORTED_LANGUAGES,
+        }, status=status.HTTP_200_OK)
+
+    def patch(self, request):
+        # Only primary/admin users can change tenant-level language
+        if not request.user.has_perm('ssapi.can_change_organization_name'):
+            return Response(
+                {'error': str(_('You do not have permission to perform this action.'))},
+                status=status.HTTP_403_FORBIDDEN,
+            )
+
+        tenant = _get_user_tenant(request.user)
+        if not tenant:
+            return Response(
+                {'error': str(_('Tenant not found.'))},
+                status=status.HTTP_404_NOT_FOUND,
+            )
+
+        language = request.data.get('language')
+        if not language:
+            return Response(
+                {'error': _('Please provide a "language" field.')},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        if language not in VALID_LANG_CODES:
+            return Response(
+                {'error': _('Invalid language code. Supported: en, hi')},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        tenant.default_language = language
+        tenant.save(update_fields=['default_language'])
+
+        return Response({
+            'message':          str(_('Tenant language updated successfully.')),
+            'tenant_id':        str(tenant.id),
+            'default_language': language,
+        }, status=status.HTTP_200_OK)
+-----------------------------------------------------------------------------------------------------
+
+locale
+  en/LC_MESSAGES
+  hi/LC_MESSAGES
+  
+Django.po
+
+  # Hindi (hi) translations for ssapi
+
+msgid ""
+msgstr ""
+"Project-Id-Version: ssapi 1.0\n"
+"Language: hi\n"
+"MIME-Version: 1.0\n"
+"Content-Type: text/plain; charset=UTF-8\n"
+"Content-Transfer-Encoding: 8bit\n"
+"Plural-Forms: nplurals=2; plural=(n != 1);\n"
+
+msgid "Login successful."
+msgstr "लॉगिन सफल हुआ।"
+
+msgid "Invalid credentials."
+msgstr "अमान्य क्रेडेंशियल।"
+
+msgid "Account is inactive."
+msgstr "खाता निष्क्रिय है।"
+
+msgid "OTP sent to your registered email."
+msgstr "आपके पंजीकृत ईमेल पर OTP भेजा गया है।"
+
+msgid "Invalid or expired OTP."
+msgstr "OTP अमान्य या समाप्त हो चुका है।"
+
+msgid "OTP verified successfully."
+msgstr "OTP सफलतापूर्वक सत्यापित हुआ।"
+
+msgid "Logout successful."
+msgstr "लॉगआउट सफल हुआ।"
+
+msgid "Token not provided."
+msgstr "टोकन प्रदान नहीं किया गया।"
+
+msgid "Token is invalid or expired."
+msgstr "टोकन अमान्य या समाप्त हो चुका है।"
+
+msgid "Authentication credentials were not provided."
+msgstr "प्रमाणीकरण क्रेडेंशियल प्रदान नहीं किए गए।"
+
+msgid "User created successfully."
+msgstr "उपयोगकर्ता सफलतापूर्वक बनाया गया।"
+
+msgid "User deleted successfully."
+msgstr "उपयोगकर्ता सफलतापूर्वक हटाया गया।"
+
+djnago.po--------------
+# English (en) translations for ssapi
+# This is the base language, msgstr should match msgid.
+msgid ""
+msgstr ""
+"Project-Id-Version: ssapi 1.0\n"
+"Report-Msgid-Bugs-To: \n"
+"POT-Creation-Date: 2026-04-01 16:00+0530\n"
+"PO-Revision-Date: 2026-04-01 16:00+0530\n"
+"Last-Translator: Admin\n"
+"Language-Team: English\n"
+"Language: en\n"
+"MIME-Version: 1.0\n"
+"Content-Type: text/plain; charset=UTF-8\n"
+"Content-Transfer-Encoding: 8bit\n"
+"Plural-Forms: nplurals=2; plural=(n != 1);\n"
+
+msgid "Login successful."
+msgstr "Login successful."
+
+msgid "Invalid credentials."
+msgstr "Invalid credentials."
+
+msgid "Account is inactive."
+msgstr "Account is inactive."
+
+
+----------------------------------------------------------------------------------
+middleware
+  i18n_middleware.py
+   
+   from django.utils import translation
+from django.utils.translation import activate
+
+
+class LanguageMiddleware:
+    """
+    Tenant-level i18n Middleware.
+
+    Language resolution order:
+      1. Authenticated user's `language_preference` (user-level override)
+      2. User's tenant's `default_language`
+      3. Django default ('en')
+
+    Must be placed AFTER AuthenticationMiddleware in MIDDLEWARE settings.
+    """
+
+    def __init__(self, get_response):
+        self.get_response = get_response
+
+    def __call__(self, request):
+        # ✅ DEBUG logs
+        print("USER:", request.user)
+        print("IS AUTH:", request.user.is_authenticated)
+
+        language = self._resolve_language(request)
+        print("LANGUAGE:", language)
+
+        activate(language)
+        request.LANGUAGE_CODE = language
+
+        response = self.get_response(request)
+        response['Content-Language'] = language
+        return response
+
+    def _resolve_language(self, request):
+        """Determine the correct language for the current request."""
+        if request.user.is_authenticated:
+            # 1. User-level override
+            lang = getattr(request.user, 'language_preference', None)
+            if lang:
+                return lang
+
+            # 2. Tenant default language
+            try:
+                lang = request.user.get_effective_language()
+                if lang:
+                    return lang
+            except Exception:
+                pass
+
+        # 3. Fallback to English
+        return 'en'
+
+--------------------------------------Settings.py-------------
+MIDDLEWARE = [
+    "corsheaders.middleware.CorsMiddleware",  
+    "django.middleware.security.SecurityMiddleware",
+    'whitenoise.middleware.WhiteNoiseMiddleware',  # Add this
+    "django.contrib.sessions.middleware.SessionMiddleware",
+    "django.middleware.locale.LocaleMiddleware",  # i18n: must be after SessionMiddleware
+    "django.middleware.common.CommonMiddleware",
+    "django.middleware.csrf.CsrfViewMiddleware",
+    "django.contrib.auth.middleware.AuthenticationMiddleware",
+    # Custom i18n middleware for tenant/user language detection
+    "ssapi.middleware.i18n_middleware.LanguageMiddleware",
+    # Custom middleware for Geo Restriction
+    #"ssapi.middleware.geo_restriction_middleware.GeoRestrictionMiddleware",
+    # Custom middleware for Number of Sessions per User
+    #"ssapi.middleware.number_restrict_user_sessions.OneSessionPerUserMiddleware",
+
+    "django.contrib.messages.middleware.MessageMiddleware",
+    "django.middleware.clickjacking.XFrameOptionsMiddleware",
+
+
+-----------------middleware.py-------------------------------
+from django.conf import settings
+from django.contrib.messages.storage import default_storage
+from django.utils.deprecation import MiddlewareMixin
+
+
+class MessageMiddleware(MiddlewareMixin):
+    """
+    Middleware that handles temporary messages.
+    """
+
+    def process_request(self, request):
+        request._messages = default_storage(request)
+
+    def process_response(self, request, response):
+        """
+        Update the storage backend (i.e., save the messages).
+
+        Raise ValueError if not all messages could be stored and DEBUG is True.
+        """
+        # A higher middleware layer may return a request which does not contain
+        # messages storage, so make no assumption that it will be there.
+        if hasattr(request, "_messages"):
+            unstored_messages = request._messages.update(response)
+            if unstored_messages and settings.DEBUG:
+                raise ValueError("Not all temporary messages could be stored.")
+        return response
+
+-------------------------------profile.py----------------------
+        lang = getattr(request.user, "get_effective_language", lambda: "en")()
+        activate(lang)
+
+    return Response({
+                "message": _("Task created successfully."),
+                "key": "task_created",
+                "data": serializer.data
+            })
+
+        return Response({
+            "error": _("Invalid data provided."),
+            "key": "invalid_data",
+            "details": serializer.errors
+        }, status=400)
+--------------------------------------------------------------------
+class CurrentUserDetails(APIView):
+    permission_classes = [IsAuthenticated]
+    # def get(self, request):
+    #     user = request.user
+    #     serializer = CustomUserSerializerForGet(user)
+    #     return Response(serializer.data, status=status.HTTP_200_OK)
+    def get(self, request):
+        user = request.user
+        serializer = CustomUserSerializerForGet(user)
+
+        roles = list(user.groups.values_list("name", flat=True))
+        permissions_dict = defaultdict(list)
+
+        all_permissions = user.get_all_permissions()
+
+        # split permissions into app_label + codename
+        permission_map = {
+            (p.split(".")[0], p.split(".")[1]) for p in all_permissions
+        }
+
+        permissions = Permission.objects.filter(
+            codename__in=[codename for _, codename in permission_map]
+        ).select_related("content_type")
+
+        for perm in permissions:
+            key = (perm.content_type.app_label, perm.codename)
+
+            if key not in permission_map:
+                continue
+
+            module = perm.content_type.model
+            action = perm.codename.replace(f"_{module}", "")
+            action = action.replace("can_", "")
+
+            permissions_dict[module].append(action)
+
+        return Response({
+            "user": serializer.data,
+            "roles": roles,
+            "permissions": permissions_dict
+        }, status=status.HTTP_200_OK)
+    def patch(self, request):
+        lang = getattr(request.user, "get_effective_language", lambda: "en")()
+        activate(lang)
+        if not request.user.has_perm("ssapi.change_customuser"):
+            return Response(status=status.HTTP_403_FORBIDDEN)
+        user = request.user
+        serializer = CustomUserUpdateSerializer(user, data=request.data, partial=True)
+
+        if serializer.is_valid():
+            serializer.save()
+            return Response({
+                "message": _("User updated successfully."),
+                "key": "user_updated",
+                "data": serializer.data
+            }, status=status.HTTP_200_OK)
+            
+        return Response({
+            "error": _("Invalid data provided."),
+            "key": "invalid_data",
+            "details": serializer.errors
+        }, status=400)
+-----------------------------------------------------------------------------Front End-----------------------------------------------------------------
+hi.json
+
+{
+  "toast": {
+    "project_created": "प्रोजेक्ट सफलतापूर्वक बनाया गया।  ",
+    "language_updated": "भाषा सफलतापूर्वक अपडेट की गई।"
+  },
+  "sidebar": {
+    "dashboard": "डैशबोर्ड",
+    "projects": "प्रोजेक्ट्स",
+    "targets": "टार्गेट्स",
+    "scans": "स्कैन्स",
+    "risk": "रिस्क",
+    "compliance": "अनुपालन",
+    "settings": "सेटिंग्स",
+    "support": "सहायता",
+    "log_out": "लॉग आउट"
+  },
+  "projects": {
+    "title": "प्रोजेक्ट्स",
+    "desc": "प्रोजेक्ट्स आपको अपने वर्कफ़्लो पर एसेट्स को ग्रुप करने की अनुमति देते हैं",
+    "create_new_project_title": "नया प्रोजेक्ट बनाएं",
+    "create_new_project_content": "एक नया सिक्योरिटी प्रोजेक्ट शुरू करने और अपने स्कैन टार्गेट्स को परिभाषित करने के लिए यहां क्लिक करें।",
+    "projects_management_title": "प्रोजेक्ट प्रबंधन",
+    "projects_management_content": "अपने सभी सिक्योरिटी प्रोजेक्ट्स को यहां प्रबंधित करें। आप फ़िल्टर कर सकते हैं, खोज सकते हैं और अपने स्कैन्स की स्थिति को ट्रैक कर सकते हैं।",
+    "sync": "सिंक करें",
+    "add_projects": "प्रोजेक्ट्स जोड़ें",
+    "add_project_modal": "प्रोजेक्ट जोड़ें",
+    "add_manually": "मैन्युअल रूप से जोड़ें",
+    "adding": "जोड़ा जा रहा है..",
+    "import_csv": "CSV आयात करें",
+    "upgrade_to_add": "प्रोजेक्ट जोड़ने के लिए आपको अपना प्लान अपग्रेड करना होगा।",
+    "search": "खोजें...",
+    "cancel": "रद्द करें",
+    "back": "वापस",
+    "next": "अगला",
+    "finish": "पूरा करें (~1 मिनट लगता है)",
+    "project_info": "प्रोजेक्ट की जानकारी",
+    "targets": "टार्गेट्स",
+    "additional_info": "अतिरिक्त जानकारी",
+    "review": "समीक्षा",
+    "wizard_step_1": "स्टेप 1 — प्रोजेक्ट विवरण",
+    "project_name_placeholder": "प्रोजेक्ट का नाम (उदा: Q1 सुरक्षा ऑडिट)*",
+    "attributes_placeholder": "विशेषताएं (उदा: वेब, मोबाइल, API)*",
+    "description_label": "विवरण (यह प्रोजेक्ट किस बारे में है?)*",
+    "start_date": "आरंभ तिथि",
+    "end_date": "अंतिम तिथि",
+    "wizard_step_2": "स्टेप 2 — टार्गेट्स चुनें",
+    "wizard_step_3": "स्टेप 3 — अतिरिक्त जानकारी",
+    "testing_window_label": "पसंदीदा टेस्टिंग समय (उदा: रात 10 बजे - सुबह 4 बजे)",
+    "exclusions_label": "छूट (उदा: /admin, 192.168.1.1)",
+    "review_information": "जानकारी की समीक्षा करें",
+    "project_name_label": "प्रोजेक्ट का नाम",
+    "attributes_label": "विशेषताएं",
+    "targets_label": "टार्गेट्स",
+    "no_targets_selected": "कोई टार्गेट नहीं चुना गया",
+    "description": "विवरण",
+    "time_window_testing": "टेस्टिंग के लिए समय विंडो",
+    "exclusions": "छूट"
+  }
+}
+
+
+---------------------en.json---------------------------------
+{
+  "toast": {
+    "project_created": "Project created successfully!",
+    "project_updated": "Project updated successfully!",
+    "project_clone": "Project cloned successfully",
+    "project_activated": "Project activated successfully!",
+    "project_deactivated": "Project deactivated successfully!",
+    "project_deleted": "Project deleted successfully!",
+    "target_created": "Target created successfully!",
+    "target_updated": "Target updated successfully!",
+    "target_deleted": "Target deleted successfully!",
+    "consent_created": "Consent created successfully!",
+    "consent_updated": "Consent updated successfully!",
+    "ai_chat_enabale":"AI Chat On",
+    "file_uploaded":"File uploaded successfully",
+    "document_deleted":"Document deleted successfully",
+    "chat_session":"Chat session created",
+    "template_updated":"Template updated successfully",
+    "report_settings":"Report setting updated successfully",
+    "organization_updated":"Organization updated",
+    "profile_updated":"Profile updated successfully",
+    "logo_uploaded":"Logo uploaded successfully",
+    "user_invited":"User invited successfully",
+    "contact_role":"Contact Role Successfully Updated",
+    "upload_questionnaire":"Successfully Upload Questionnaire!",
+    "document_uploaded": "Document uploaded successfully!",
+    "something_wrong": "Something went wrong. Please try again.",
+    "project_create_failed": "Failed to create project.",
+    "project_update_failed": "Failed to update project.",
+    "target_create_failed": "Failed to create target.",
+    "target_update_failed": "Failed to update target.",
+    "consent_upload_failed": "Failed to upload consent form.",
+    "document_upload_failed": "Failed to upload document.",
+    "network_error": "Network error. Please check your connection.",
+    "server_error": "Server error occurred. Please try again later.",
+    "language_updated": "Language updated successfully"
+  },
+  "sidebar": {
+    "dashboard": "Dashboard",
+    "projects": "Projects",
+    "targets": "Targets",
+    "scans": "Scans",
+    "risk": "Risk",
+    "compliance": "Compliance",
+    "settings": "Settings",
+    "support": "Support",
+    "log_out": "Log out"
+  },
+  "projects": {
+    "title": "Projects",
+    "desc": "Projects allow you to group assets on your workflows",
+    "create_new_project_title": "Create New Project",
+    "create_new_project_content": "Click here to start a new security project and define your scan targets.",
+    "projects_management_title": "Projects Management",
+    "projects_management_content": "Manage all your security projects here. You can filter, search, and track the status of your scans.",
+    "sync": "Sync",
+    "add_projects": "Add Projects",
+    "add_project_modal": "Add Project",
+    "add_manually": "Add manually",
+    "adding": "Adding..",
+    "import_csv": "Import CSV",
+    "upgrade_to_add": "You have to upgrade your plan to add projects.",
+    "search": "Search...",
+    "cancel": "Cancel",
+    "back": "Back",
+    "next": "Next",
+    "finish": "Finish (takes ~1 min)",
+    "project_info": "Project Info",
+    "targets": "Targets",
+    "additional_info": "Additional Info",
+    "review": "Review",
+    "wizard_step_1": "Step 1 — Project Details",
+    "project_name_placeholder": "Project name (e.g., Q1 Security Audit)*",
+    "attributes_placeholder": "Attributes (e.g., Web, Mobile, API)*",
+    "description_label": "Description (What is this project about?)*",
+    "start_date": "Start Date",
+    "end_date": "End Date",
+    "wizard_step_2": "Step 2 — Select Targets",
+    "wizard_step_3": "Step 3 — Additional Info",
+    "testing_window_label": "Preferred Testing Window (e.g., 10 PM - 4 AM)",
+    "exclusions_label": "Exclusions (e.g., /admin, 192.168.1.1)",
+    "review_information": "Review Information",
+    "project_name_label": "Project Name",
+    "attributes_label": "Attributes",
+    "targets_label": "Targets",
+    "no_targets_selected": "No targets selected",
+    "description": "Description",
+    "time_window_testing": "Time Window for Testing",
+    "exclusions": "Exclusions"
+  }
+}
+-------------------------------i18n.js-------------------------------------
+import i18n from "i18next";
+import { initReactI18next } from "react-i18next";
+
+import en from "./en.json";
+import de from "./de.json";
+import fr from "./fr.json";
+import es from "./es.json";
+import hi from "./hi.json";
+
+i18n
+  .use(initReactI18next)
+  .init({
+    resources: {
+      en: { translation: en },
+      de: { translation: de },
+      fr: { translation: fr },
+      es: { translation: es },
+      hi: { translation: hi }
+
+    },
+    lng: "en",
+    fallbackLng: "en",
+    interpolation: {
+      escapeValue: false
+    }
+  });
+
+export default i18n;
+----------------------------------------------utils/toastUtils.js---------------------------------
+
+import {toast} from "react-hot-toast";
+import i18n from "../i18n";
+
+export const tSuccess = (key, params = {}) => {
+  toast.success(i18n.t(key, params));
+};
+
+export const tError = (key, params = {}) => {
+  toast.error(i18n.t(key, params));
+};
+
+
+createProject.js----------------------------------------------
+import { tSuccess } from "../../utils/toastUtils";
+  // }
+
+  try {
+    const res = await makeRequest({
+      method: "POST",
+      url: PROJECT_APIS.CREATE,
+      data: data,
+    });
+    if (toastActive) toast.dismiss(t);
+    dispatch({
+      type: PROJECT_ACTION_TYPES.CREATE.SUCCESS,
+      payload: res.data,
+    });
+     tSuccess("toast.project_created");
+----------------------------------------------------LanguageSwitcher.jsx---------------------------------
+
+import React, { useState, useRef, useEffect } from "react";
+import i18n from "../../i18n";
+import { ChevronDownIcon } from "@heroicons/react/24/outline";
+import { getLanguages } from "../../api/i18n/getLanguages";
+import { useDispatch, useSelector } from "react-redux";
+import updateLanguage from "../../api/i18n/updateLanguage";
+import { useKeycloak } from "@react-keycloak/web";
+
+const LanguageSwitcher = () => {
+  const [open, setOpen] = useState(false);
+  // const [selected, setSelected] = useState("en"); // default only
+  const [selected, setSelected] = useState(null);
+  const dropdownRef = useRef();
+  const [confirmOpen, setConfirmOpen] = useState(false);
+  const [pendingLang, setPendingLang] = useState(null);
+  const handleSelect = (lang) => {
+    setPendingLang(lang);   // store selected language
+    setConfirmOpen(true);   // open dialog
+  };
+  const dispatch = useDispatch();
+  const { languages = [], loading } = useSelector((state) => state.i18n);
+  const userProfileRole = useSelector((state) => state.settings.profile);
+  console.log("userProfileRole------", userProfileRole)
+
+  const { keycloak } = useKeycloak(); // ✅ This is the correct instance
+
+  useEffect(() => {
+    getLanguages(dispatch);
+  }, []);
+
+
+  const handleConfirm = async () => {
+    if (!pendingLang) return;
+
+    console.log("Updating language to:", pendingLang.code);
+    await updateLanguage(dispatch, {
+      language: pendingLang.code,
+    });
+    const idToken = localStorage.getItem("idToken");
+    localStorage.removeItem("accessToken");
+    localStorage.removeItem("refreshToken");
+    localStorage.removeItem("idToken");
+
+    keycloak.logout({
+      redirectUri: window.location.origin,
+      idTokenHint: idToken,
+    });
+
+    // i18n.changeLanguage(pendingLang.code);
+    // // localStorage.setItem("lang", pendingLang.code);
+
+    // setSelected(pendingLang.code);
+    setConfirmOpen(false);
+  };
+
+  const handleCancel = () => {
+    setConfirmOpen(false);
+    setPendingLang(null);
+  };
+  // close on outside click
+  useEffect(() => {
+    const handleClickOutside = (e) => {
+      if (!dropdownRef.current?.contains(e.target)) {
+        setOpen(false);
+      }
+    };
+    document.addEventListener("click", handleClickOutside);
+    return () => document.removeEventListener("click", handleClickOutside);
+  }, []);
+  // useEffect(() => {
+  //   const backendLang = userProfileRole?.user?.effective_language;
+
+  //   if (backendLang) {
+  //     setSelected(backendLang);                
+  //     i18n.changeLanguage(backendLang);        
+  //     localStorage.setItem("lang", backendLang); 
+  //   }
+  // }, [userProfileRole]);
+  useEffect(() => {
+    const backendLang = userProfileRole?.user?.effective_language;
+
+    if (backendLang) {
+      setSelected(backendLang);
+      i18n.changeLanguage(backendLang);
+    }
+  }, [userProfileRole]);
+  const currentLang = languages.find((l) => l.code === selected);
+
+  return (
+    <div className="relative inline-block text-left" ref={dropdownRef}>
+
+      {/* Button */}
+      <button
+        onClick={() => setOpen(!open)}
+        className="flex items-center gap-2 px-4 py-2 rounded-xl bg-white shadow-md hover:shadow-lg border border-gray-200 transition-all"
+      >
+        <span className="font-medium">
+          {currentLang ? currentLang.name : "Select"}
+        </span>
+
+        <ChevronDownIcon
+          className={`w-4 h-4 text-gray-500 transition-transform duration-200 ${open ? "rotate-180" : ""
+            }`}
+        />
+      </button>
+
+      {/* Dropdown */}
+      {open && (
+        <div className="absolute mt-2 w-44 bg-white border border-gray-200 rounded-xl shadow-lg z-50 overflow-hidden animate-fadeIn">
+
+          {loading ? (
+            <div className="p-3 text-sm text-gray-500">Loading...</div>
+          ) : (
+            languages.map((lang) => (
+              <div
+                key={lang.code}
+                onClick={() => handleSelect(lang)}
+                className={`flex items-center gap-3 px-4 py-2 cursor-pointer hover:bg-gray-100 transition ${selected === lang.code ? "bg-gray-100 font-semibold" : ""
+                  }`}
+              >
+                <span>{lang.name}</span>
+                <span className="text-xs text-gray-400">
+                  ({lang.native})
+                </span>
+              </div>
+            ))
+          )}
+        </div>
+      )}
+
+      {confirmOpen && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black bg-opacity-40">
+
+          <div className="bg-white rounded-xl shadow-lg w-[420px] p-5">
+
+            <h3 className="text-lg font-semibold mb-2">
+              Change Language
+            </h3>
+
+            <p className="text-sm text-gray-600 mb-4">
+              Are you sure you want to switch to{" "}
+              <span className="font-medium">
+                {pendingLang?.name}
+              </span>
+              ?
+            </p>
+
+            <div className="flex justify-end gap-3">
+
+              <button
+                onClick={handleCancel}
+                className="px-4 py-2 rounded-lg border text-gray-600 hover:bg-gray-100"
+              >
+                Cancel
+              </button>
+
+              <button
+                onClick={handleConfirm}
+                className="px-4 py-2 rounded-lg bg-primary-gradient text-white"
+              >
+                Confirm
+              </button>
+
+            </div>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+};
+
+export default LanguageSwitcher;
+-------------------------------------------------------------App.jsx---------------------------------
+  useEffect(() => {
+    const backendLang = userProfileRole?.user?.effective_language;
+    if (backendLang) {
+      i18n.changeLanguage(backendLang);
+    }
+  }, [userProfileRole]);
